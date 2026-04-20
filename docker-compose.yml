@@ -1,0 +1,282 @@
+version: "3.9"
+
+# ---------------------------------------------------------------------------
+# Networks
+# ---------------------------------------------------------------------------
+networks:
+  dl_internal:
+    driver: bridge
+  dl_honeytrap:
+    driver: bridge
+
+# ---------------------------------------------------------------------------
+# Volumes
+# ---------------------------------------------------------------------------
+volumes:
+  cerebrum_data:
+  orchestrator_data:
+  discovery_data:
+  honeytrap_logs:
+  redis_data:
+
+# ---------------------------------------------------------------------------
+# Services
+# ---------------------------------------------------------------------------
+services:
+
+  # ── Redis (optional queue backend) ──────────────────────────────────────
+  redis:
+    image: redis:7.2-alpine
+    container_name: dl_redis
+    restart: unless-stopped
+    networks: [dl_internal]
+    volumes: [redis_data:/data]
+    command: redis-server --save 60 1 --loglevel warning
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # ── Cerebrum (Decision Engine) ───────────────────────────────────────────
+  cerebrum:
+    build:
+      context: ./cerebrum
+      dockerfile: Dockerfile
+    container_name: dl_cerebrum
+    restart: unless-stopped
+    networks: [dl_internal]
+    volumes:
+      - cerebrum_data:/data
+    environment:
+      CEREBRUM_DB_PATH: /data/cerebrum.db
+      ORCHESTRATOR_URL: http://orchestrator:8000
+      HMAC_SECRET: ${HMAC_SECRET:-change-me-in-production}
+      DEFAULT_RULES_PATH: /app/default_rules.json
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/healthz"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+    depends_on:
+      - orchestrator
+
+  # ── Orchestrator ─────────────────────────────────────────────────────────
+  orchestrator:
+    build:
+      context: ./orchestrator
+      dockerfile: Dockerfile
+    container_name: dl_orchestrator
+    restart: unless-stopped
+    networks: [dl_internal, dl_honeytrap]
+    volumes:
+      - orchestrator_data:/data
+    environment:
+      ORCHESTRATOR_DB_PATH: /data/orchestrator.db
+      HMAC_SECRET: ${HMAC_SECRET:-change-me-in-production}
+      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-14400}
+      NGINX_MAP_PATH: /etc/nginx/conf.d/dl_upstream_map.conf
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/healthz"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+
+  # ── Ingestion ─────────────────────────────────────────────────────────────
+  ingestion:
+    build:
+      context: ./ingestion
+      dockerfile: Dockerfile
+    container_name: dl_ingestion
+    restart: unless-stopped
+    networks: [dl_internal]
+    volumes:
+      - honeytrap_logs:/var/log/honeytrap:ro
+    environment:
+      CEREBRUM_URL: http://cerebrum:8001
+      HMAC_SECRET: ${HMAC_SECRET:-change-me-in-production}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      INGEST_LOG_PATHS: /var/log/honeytrap/events.jsonl
+      ENABLE_FILE_INGEST: "true"
+      REQUIRE_HMAC_ON_WEBHOOK: "false"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8002:8002"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+    depends_on:
+      cerebrum:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ── Discovery (ML Pipeline) ───────────────────────────────────────────────
+  discovery:
+    build:
+      context: ./discovery
+      dockerfile: Dockerfile
+    container_name: dl_discovery
+    restart: unless-stopped
+    networks: [dl_internal]
+    volumes:
+      - cerebrum_data:/data:ro          # read Cerebrum DB
+      - discovery_data:/data/discovery  # write outputs
+    environment:
+      CEREBRUM_DB_PATH: /data/cerebrum.db
+      DISCOVERY_OUTPUT_DIR: /data/discovery
+      IF_CONTAMINATION: "0.05"
+      RANDOM_SEED: "42"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8004:8004"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8004/healthz"]
+      interval: 60s
+      timeout: 15s
+      start_period: 30s
+      retries: 3
+    depends_on:
+      cerebrum:
+        condition: service_healthy
+
+  # ── Dashboard Backend ─────────────────────────────────────────────────────
+  dashboard-backend:
+    build:
+      context: ./dashboard/backend
+      dockerfile: Dockerfile
+    container_name: dl_dashboard_backend
+    restart: unless-stopped
+    networks: [dl_internal]
+    environment:
+      CEREBRUM_URL: http://cerebrum:8001
+      ORCHESTRATOR_URL: http://orchestrator:8000
+      DISCOVERY_URL: http://discovery:8004
+      DASHBOARD_SECRET: ${DASHBOARD_SECRET:-dashboard-secret-change-me}
+      DASHBOARD_USER: ${DASHBOARD_USER:-admin}
+      DASHBOARD_PASS: ${DASHBOARD_PASS:-admin}
+      TOKEN_TTL_SECONDS: "28800"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "8003:8003"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8003/healthz"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+    depends_on:
+      cerebrum:
+        condition: service_healthy
+      orchestrator:
+        condition: service_healthy
+
+  # ── Dashboard Frontend ────────────────────────────────────────────────────
+  dashboard-frontend:
+    build:
+      context: ./dashboard/frontend
+      dockerfile: Dockerfile
+    container_name: dl_dashboard_frontend
+    restart: unless-stopped
+    networks: [dl_internal]
+    ports:
+      - "3000:3000"
+    depends_on:
+      - dashboard-backend
+
+  # ── Honeytrap level-1 instances (×5) ─────────────────────────────────────
+  honeytrap-l1-1:
+    image: honeytrap/honeytrap:latest
+    container_name: dl_honeytrap_l1_1
+    restart: unless-stopped
+    networks: [dl_honeytrap]
+    volumes:
+      - honeytrap_logs:/var/log/honeytrap
+      - ./honeytrap/config-l1.toml:/etc/honeytrap/config.toml:ro
+    ports:
+      - "2222:22"
+
+  honeytrap-l1-2:
+    image: honeytrap/honeytrap:latest
+    container_name: dl_honeytrap_l1_2
+    restart: unless-stopped
+    networks: [dl_honeytrap]
+    volumes:
+      - honeytrap_logs:/var/log/honeytrap
+      - ./honeytrap/config-l1.toml:/etc/honeytrap/config.toml:ro
+
+  honeytrap-l1-3:
+    image: honeytrap/honeytrap:latest
+    container_name: dl_honeytrap_l1_3
+    restart: unless-stopped
+    networks: [dl_honeytrap]
+    volumes:
+      - honeytrap_logs:/var/log/honeytrap
+      - ./honeytrap/config-l1.toml:/etc/honeytrap/config.toml:ro
+
+  honeytrap-l1-4:
+    image: honeytrap/honeytrap:latest
+    container_name: dl_honeytrap_l1_4
+    restart: unless-stopped
+    networks: [dl_honeytrap]
+    volumes:
+      - honeytrap_logs:/var/log/honeytrap
+      - ./honeytrap/config-l1.toml:/etc/honeytrap/config.toml:ro
+
+  honeytrap-l1-5:
+    image: honeytrap/honeytrap:latest
+    container_name: dl_honeytrap_l1_5
+    restart: unless-stopped
+    networks: [dl_honeytrap]
+    volumes:
+      - honeytrap_logs:/var/log/honeytrap
+      - ./honeytrap/config-l1.toml:/etc/honeytrap/config.toml:ro
+
+  # ── Honeytrap level-2 instances (×3) ─────────────────────────────────────
+  honeytrap-l2-1:
+    image: honeytrap/honeytrap:latest
+    container_name: dl_honeytrap_l2_1
+    restart: unless-stopped
+    networks: [dl_honeytrap]
+    volumes:
+      - honeytrap_logs:/var/log/honeytrap
+      - ./honeytrap/config-l2.toml:/etc/honeytrap/config.toml:ro
+
+  honeytrap-l2-2:
+    image: honeytrap/honeytrap:latest
+    container_name: dl_honeytrap_l2_2
+    restart: unless-stopped
+    networks: [dl_honeytrap]
+    volumes:
+      - honeytrap_logs:/var/log/honeytrap
+      - ./honeytrap/config-l2.toml:/etc/honeytrap/config.toml:ro
+
+  honeytrap-l2-3:
+    image: honeytrap/honeytrap:latest
+    container_name: dl_honeytrap_l2_3
+    restart: unless-stopped
+    networks: [dl_honeytrap]
+    volumes:
+      - honeytrap_logs:/var/log/honeytrap
+      - ./honeytrap/config-l2.toml:/etc/honeytrap/config.toml:ro
+
+  # ── Honeytrap level-3 instance (×1) ──────────────────────────────────────
+  honeytrap-l3-1:
+    image: honeytrap/honeytrap:latest
+    container_name: dl_honeytrap_l3_1
+    restart: unless-stopped
+    networks: [dl_honeytrap]
+    volumes:
+      - honeytrap_logs:/var/log/honeytrap
+      - ./honeytrap/config-l3.toml:/etc/honeytrap/config.toml:ro
